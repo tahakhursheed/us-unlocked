@@ -1036,12 +1036,35 @@ const App = {
   liveJoined: false, pendingInsight: null,
 };
 
+/* ============================================================
+   CLOUD SYNC — lets any device join by room code.
+   Point SYNC_URL at a Firebase Realtime Database (free Spark plan):
+     1. console.firebase.google.com → Add project
+     2. Build → Realtime Database → Create database → Start in test mode
+     3. Copy the URL shown (e.g. https://us-unlocked-abc-default-rtdb.firebaseio.com)
+     4. Paste it below.
+   Leave empty to keep everything local (invite link still works cross-device).
+   ============================================================ */
+const SYNC_URL = ''; // e.g. 'https://your-project-default-rtdb.firebaseio.com'
+
+async function syncPull(code) {
+  if (!SYNC_URL) return null;
+  try {
+    const r = await fetch(`${SYNC_URL}/rooms/${code}.json`);
+    if (!r.ok) return null;
+    const d = await r.json();
+    return (d && d.room && d.room.code) ? d : null;
+  } catch (e) { return null; }
+}
+
 /* ---------- store ---------- */
 const store = {
   load(code) { try { return JSON.parse(localStorage.getItem('usu.room.' + code)); } catch (e) { return null; } },
   save() {
     if (!App.room) return;
-    try { localStorage.setItem('usu.room.' + App.room.code, JSON.stringify({ room: App.room, profile: App.profile })); localStorage.setItem('usu.last', App.room.code); } catch (e) {}
+    const payload = { room: App.room, profile: App.profile };
+    try { localStorage.setItem('usu.room.' + App.room.code, JSON.stringify(payload)); localStorage.setItem('usu.last', App.room.code); } catch (e) {}
+    if (SYNC_URL) fetch(`${SYNC_URL}/rooms/${App.room.code}.json`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).catch(() => {});
   },
 };
 function freshProfile() {
@@ -1440,10 +1463,10 @@ SCREENS.landing = {
         </div>
         <div class="door">
           <div class="label">Come back / join</div>
-          <h3>I have a code</h3>
-          <p>Rooms live on the device that made them. Enter your code to step back into your room — your shared profile remembers everything.</p>
+          <h3>I have a code or link</h3>
+          <p>Enter your room code to return to your session, or paste the invite link your partner shared — either works.</p>
           <div class="grow"></div>
-          <div class="field"><span class="label">Room code</span><input class="input" id="codeIn" placeholder="EMBER-47" style="text-transform:uppercase"></div>
+          <div class="field"><span class="label">Room code or invite link</span><input class="input" id="codeIn" placeholder="EMBER-47 or paste link here" style="text-transform:uppercase"></div>
           <button class="btn" id="btnJoin">Enter room</button>
           ${localStorage.getItem('usu.last') ? `<button class="btn ghost small" id="btnLast">↻ Continue ${esc(localStorage.getItem('usu.last'))}</button>` : ''}
         </div>
@@ -1549,12 +1572,49 @@ SCREENS.landing = {
       store.save(); applyRoleColors(); go('lobby');
       toast('Room ' + code + ' created');
     };
-    const join = () => {
-      const code = $('#codeIn').value.trim().toUpperCase();
-      const data = store.load(code);
-      if (!data) { toast('No room "' + code + '" on this device — rooms live where they were made.'); return; }
+    let _joining = false;
+    const join = async () => {
+      if (_joining) return;
+      const raw = ($('#codeIn')?.value || '').trim();
+      // Accept a full invite link pasted into the code box
+      const hashIdx = raw.indexOf('#d=');
+      if (hashIdx !== -1) {
+        try {
+          const payload = JSON.parse(decodeURIComponent(escape(atob(raw.slice(hashIdx + 3)))));
+          if (payload.room && payload.room.code) {
+            App.room = payload.room; App.profile = payload.profile || freshProfile(); App.code = payload.room.code;
+            App.me = 'p2';
+            localStorage.setItem('usu.room.' + App.code, JSON.stringify(payload));
+            localStorage.setItem('usu.last', App.code);
+            applyRoleColors(); go('lobby');
+            setTimeout(() => toast(App.room.p1.name + ' shared this room 💌'), 300);
+            return;
+          }
+        } catch (e) {}
+      }
+      const code = raw.toUpperCase();
+      if (!code) return;
+      let data = store.load(code);
+      if (!data && SYNC_URL) {
+        _joining = true;
+        const btn = $('#btnJoin');
+        if (btn) { btn.disabled = true; btn.textContent = 'Looking up…'; }
+        toast('Looking up room…');
+        data = await syncPull(code);
+        _joining = false;
+        if (btn) { btn.disabled = false; btn.textContent = 'Join'; }
+        if (data) {
+          try { localStorage.setItem('usu.room.' + code, JSON.stringify(data)); localStorage.setItem('usu.last', code); } catch (e) {}
+        }
+      }
+      if (!data) {
+        toast(SYNC_URL
+          ? 'Room "' + code + '" not found.'
+          : 'No room "' + code + '" on this device — ask your partner to share the room link from their lobby.');
+        return;
+      }
       App.room = data.room; App.profile = data.profile; App.code = code;
-      App.me = 'p1'; // returning player by default; the lobby has a "playing as" switch
+      App.me = 'p1';
       applyRoleColors(); go('lobby');
     };
     $('#btnJoin').onclick = join;
@@ -1605,6 +1665,14 @@ SCREENS.lobby = {
       </div>
 
       <div id="modeExtra"></div>
+
+      <div class="card" style="margin-top:28px;display:flex;align-items:center;gap:16px;flex-wrap:wrap">
+        <div style="flex:1;min-width:180px">
+          <div class="label" style="margin-bottom:4px">Partner on a different device?</div>
+          <p class="muted small" style="margin:0">Send them this link — they tap it and land right here in your room.</p>
+        </div>
+        <button class="btn ghost" id="btnShareRoom">Copy link</button>
+      </div>
 
       <div style="margin-top:38px;width:100%">
         <div class="label">Tonight’s set — session ${n}</div>
@@ -1682,6 +1750,17 @@ SCREENS.lobby = {
       go('lobby');
     });
     $('#btnCopyCode').onclick = () => { navigator.clipboard?.writeText(App.room.code); toast('Code copied'); };
+    const shareRoomBtn = $('#btnShareRoom');
+    const shareLink = buildInviteLink();
+    if (navigator.share) {
+      shareRoomBtn.textContent = 'Share with ' + THEM().name;
+      shareRoomBtn.className = 'btn primary';
+      shareRoomBtn.onclick = () => navigator.share({ title: 'Us, Unlocked', url: shareLink }).catch(() => {});
+    } else {
+      shareRoomBtn.onclick = () => navigator.clipboard?.writeText(shareLink)
+        .then(() => toast('Link copied — send it to ' + THEM().name))
+        .catch(() => { prompt('Copy this link:', shareLink); });
+    }
     $('#btnBegin').onclick = () => {
       App.mode = mode;
       if (mode === 'live' && !App.liveJoined) { toast('Waiting for the second tab to connect…'); return; }
